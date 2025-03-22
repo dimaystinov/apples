@@ -1,7 +1,7 @@
 import os
 
 # Base directory
-base_dir = os.path.expanduser("~/PycharmProjects/apples")
+base_dir = os.path.expanduser("/Users/mac/Apples")
 
 # cut_frame settings
 path_to_video_cut_frame = os.path.join(base_dir, 'video', 'output_1.avi')

@@ -1,19 +1,8 @@
 # Система отслеживания и классификации яблок
 
-[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/downloads/)
-[![Ultralytics YOLO](https://img.shields.io/badge/YOLO-v8.0.0-orange)](https://ultralytics.com/)
-[![OpenCV](https://img.shields.io/badge/OpenCV-4.7.0-brightgreen)](https://opencv.org/)
-
 ## Обзор проекта
 Этот проект представляет собой комплексную систему для отслеживания и классификации яблок в видеопотоке. Используя современные технологии компьютерного зрения и машинного обучения, система способна в реальном времени обнаруживать яблоки, отслеживать их перемещение и классифицировать их качество.
 
-## Начало работы
-
-Следуйте этим шагам для настройки и запуска проекта:
-
-1. Клонируйте репозиторий: git clone git@github.com:brainnotincluded/Apples.git
-2. Установите необходимые зависимости: pip install -r requirements.txt
-3. Запустите оптимизированный скрипт pipeline_optimized.py: Apples/pipelines/pipline_optimized.py
 ## Основные компоненты
 
 ### 1. Модели YOLO
