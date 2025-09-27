@@ -1,0 +1,58 @@
+# Большие файлы и медиа
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.zip
+*.rar
+*.7z
+
+# Папки с изображениями
+only_apples/
+only_apples\ 2/
+only_apples\ 3/
+only_apples\ 4/
+pipelines/only_apples/
+
+# Временные файлы
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.so
+
+# Системные файлы
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# IDE файлы
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Логи
+*.log
+
+# Модели и веса (если они большие)
+*.pt
+*.pth
+*.h5
+*.pkl
+
+# Данные и датасеты
+dataset/
+data/
+*.csv
+*.json
+
+# Выходные файлы
+output/
+results/
+save/
