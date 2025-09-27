@@ -1,7 +1,7 @@
 import os
 
 # Base directory
-base_dir = os.path.expanduser("/Users/mac/Apples")
+base_dir = os.path.expanduser("/Users/apple/Apples")
 
 # cut_frame settings
 path_to_video_cut_frame = os.path.join(base_dir, 'video', 'output_1.avi')
@@ -26,7 +26,7 @@ path_to_video = os.path.join(base_dir, 'video', 'Example_1.mp4')
 # --------
 
 # main pipeline
-video_path = "../assets/out.mp4"  # Use 0 for webcam, or specify a video file path
+video_path = 0 # "../assets/apples.mp4" #"../assets/apples.mp4" # "../assets/out.mp4"  # Use 0 for webcam, or specify a video file path
 window_name = "Apples"
 count_frame = 3000
 all_the_way = False
@@ -37,3 +37,5 @@ classification_model_path = os.path.join(base_dir, 'weights', 'classification.pt
 
 video_save_path = os.path.join(base_dir, 'save')
 img_save_path = os.path.join(base_dir, 'save')
+MODBUS_HOST = '192.168.1.39'
+MODBUS_PORT = 502

@@ -1,276 +1,620 @@
 import logging
-import time
-import json
-from collections import defaultdict
-from queue import Queue
-from threading import Thread
 import cv2
+import time
+from configs.config import *
+from ultralytics import YOLO
 import numpy as np
+import os
 import torch
+import socket
+import json
 import modbus_tk.modbus_tcp as modbus_tcp
 import modbus_tk.defines as cst
-from tqdm import tqdm
-from ultralytics import YOLO
-from configs.config import *
+import traceback
+import threading
+from diameter_calibration import calculate_real_diameter
 
-logging.getLogger('ultralytics').setLevel(logging.WARNING)
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
-# Конфигурация из первого скрипта
-CAMERA_MATRIX = np.array([[803.47702386, 0., 313.04797598],
+# Camera calibration parameters
+camera_matrix = np.array([[803.47702386, 0., 313.04797598],
                           [0., 820.06811045, 259.12176435],
                           [0., 0., 1.]], dtype=np.float32)
-DIST_COEFFS = np.array([[0.56373893, -1.97307867, 0.02051511, -0.00341475, 3.39771401]], dtype=np.float32)
-FRAME_COEF = 2
-MODBUS_HOST = '192.168.1.39'
-MODBUS_PORT = 502
+dist_coeffs = np.array([[0.56373893, -1.97307867, 0.02051511, -0.00341475, 3.39771401]], dtype=np.float32)
 
-# Конфигурация обработки
+device = 'cuda' if torch.cuda.is_available() else 'mps'
+tracker = YOLO(tracker_path)
+tracker.fuse()
+tracker.model.to(device).half()
+classifier = YOLO(classification_model_path)
+classifier.fuse()
+classifier.model.to(device).half()
+
+# Global variables
+tracker_d = {}
+track_ids_in_area_out = set()
+roi_areas = []
+
 RESIZE_SIZE = (320, 320)
-SKIP_FRAMES = 4
-MAX_TRACKS = 16
-GRAPH_CONFIG = {'width': 200, 'height': 80, 'margin': 20, 'max_fps': 60, 'history_len': 100}
 
 
-class AppleTracker:
-    def __init__(self):
-        self.device = 'cuda' if torch.cuda.is_available() else 'mps'
-        self.tracker = YOLO(tracker_path)
-        self.tracker.fuse()
-        self.tracker.model.to(self.device).half()
-        self.classifier = YOLO(classification_model_path)
-        self.classifier.fuse()
-        self.classifier.model.to(self.device).half()
-        self.modbus_client = modbus_tcp.TcpMaster(host=MODBUS_HOST, port=MODBUS_PORT)
-        self.modbus_client.set_timeout(1.0)
-        self.roi_areas = []
-        self.tracking_data = defaultdict(self._init_tracking_data)
-        self.load_config()
+# Modbus client setup
+client = modbus_tcp.TcpMaster(host='192.168.1.39', port=502)
+client.set_timeout(10.0)
 
-        self.track_ids_in_area = set()
-        self.modbus_thread = Thread(target=self._modbus_server, daemon=True)
-        self.modbus_thread.start()
 
-    def _init_tracking_data(self):
-        return {
-            'frame_count': 0,
-            'class_history': [],
-            'diameter_history': [],
-            'color_history': [],
-            'last_position': (0, 0),
-            'in_roi': False
-        }
+def determine_apple_diametr(d):
+    if d >= 85:
+        return 1
+    elif 76 <= d < 85:
+        return 2
+    elif 65 <= d < 76:
+        return 3
+    elif 55 <= d < 65:
+        return 4
+    else:
+        return 5
 
-    def load_config(self):
-        try:
-            with open("config.json", "r") as f:
-                config = json.load(f)
-                self.roi_areas = config.get("roi_areas", [])
-        except FileNotFoundError:
-            pass
 
-    def save_config(self):
-        with open("config.json", "w") as f:
-            json.dump({"roi_areas": self.roi_areas}, f, indent=4)
-
-    def _modbus_server(self):
-        while True:
-            try:
-                apple_data = self._prepare_modbus_data()
-                self.modbus_client.execute(1, cst.WRITE_MULTIPLE_REGISTERS, 0, output_value=apple_data)
-                time.sleep(0.1)
-            except Exception as e:
-                print(f"Modbus error: {str(e)}")
-                time.sleep(1)
-
-    def _prepare_modbus_data(self):
+def prepare_data_for_modbus():
+    try:
         apple_data = [0, 0, 0, 0]
-        for track_id in self.track_ids_in_area:
-            data = self.tracking_data[track_id]
-            if data['diameter_history']:
-                avg_diameter = np.mean(data['diameter_history'])
-                line = self._get_line_for_position(data['last_position'])
-                if line is not None:
-                    apple_data[line] = self._determine_apple_grade(avg_diameter)
+        for track_id in track_ids_in_area_out:
+            general = tracker_d[track_id]['general']
+            line = general['line']
+            count = general['count'] or 1
+
+            avg_diameter = general['sum_D'] / count
+            bad_quality = (general['sum_bad'] / count) * 100
+
+            type_apple = 6 if bad_quality >= 80 else determine_apple_diametr(avg_diameter)
+
+            if 1 <= line <= 4:
+                apple_data[line - 1] = type_apple
+
         return apple_data
-
-    def _get_line_for_position(self, pos):
-        for i, (x1, y1, x2, y2) in enumerate(self.roi_areas):
-            if x1 <= pos[0] <= x2:
-                return min(i, 3)
-        return None
-
-    def _undistort_points(self, points):
-        corrected = cv2.undistortPoints(points, CAMERA_MATRIX, DIST_COEFFS)
-        return corrected[:, 0] * FRAME_COEF
-
-    def _calculate_diameter(self, x1, y1, x2, y2):
-        points = np.array([[[x1, y1], [x2, y2]]], dtype=np.float32)
-        corrected = self._undistort_points(points)
-        return np.linalg.norm(corrected[0] - corrected[1])
-
-    def _determine_apple_grade(self, diameter):
-        diameter_mm = diameter * 0.831  # Конверсия пикселей в мм
-        if diameter_mm >= 80: return 5
-        if 75 <= diameter_mm < 80: return 1
-        if 70 <= diameter_mm < 75: return 2
-        if 65 <= diameter_mm < 70: return 3
-        if 55 <= diameter_mm < 65: return 4
-        return 0
-
-    def _process_frame(self, frame):
-        results = self.tracker.track(frame, persist=True, conf=0.3, max_det=MAX_TRACKS, verbose=False)
-        display_frame = frame.copy()
-
-        if results and results[0].boxes:
-            boxes = results[0].boxes.cpu().numpy()
-            for box in boxes:
-                x1, y1, x2, y2 = map(int, box.xyxy[0])
-                track_id = box.id.item()
-                self._update_tracking_data(track_id, x1, y1, x2, y2, frame)
-                self._draw_annotations(display_frame, track_id, x1, y1, x2, y2)
-
-        return display_frame
-
-    def _update_tracking_data(self, track_id, x1, y1, x2, y2, frame):
-        data = self.tracking_data[track_id]
-        data['frame_count'] += 1
-        data['last_position'] = ((x1 + x2) // 2, (y1 + y2) // 2)
-
-        # Расчет диаметра
-        diameter = self._calculate_diameter(x1, y1, x2, y2)
-        data['diameter_history'].append(diameter)
-
-        # Классификация цвета
-        crop = frame[y1:y2, x1:x2]
-        if crop.size > 0:
-            hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-            data['color_history'].append(np.median(hsv[:, :, 0]))
-
-        # Проверка ROI
-        data['in_roi'] = any(x1 <= rx2 and x2 >= rx1 and y1 <= ry2 and y2 >= ry1
-                             for (rx1, ry1, rx2, ry2) in self.roi_areas)
-
-        # Классификация качества
-        resized = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB), RESIZE_SIZE)
-        tensor = torch.from_numpy(resized).permute(2, 0, 1).to(self.device).half() / 255
-        cls_result = self.classifier(tensor[None])[0]
-        cls = self.classifier.names[cls_result.probs.top1] if cls_result.probs else 'unknown'
-        data['class_history'].append(cls)
-
-    def _draw_annotations(self, frame, track_id, x1, y1, x2, y2):
-        data = self.tracking_data[track_id]
-        color = (0, 255, 0) if data['class_history'][-1] == "good" else (0, 0, 255)
-
-        # Рисуем bounding box
-        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-
-        # Отображаем информацию
-        text = f'ID {track_id} D: {np.mean(data["diameter_history"][-5:]):.1f}mm'
-        cv2.putText(frame, text, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
-
-        # Рисуем ROI зоны
-        for i, (rx1, ry1, rx2, ry2) in enumerate(self.roi_areas):
-            cv2.rectangle(frame, (rx1, ry1), (rx2, ry2), (0, 0, 255), 2)
+    except Exception as e:
+        logging.error(f"Error preparing Modbus data: {e}")
+        traceback.print_exc()
+        return [0, 0, 0, 0]
 
 
-    def run(self):
-        cv2.namedWindow('Apple Tracker')  # Create window upfront to capture key events
-        video_loader = AsyncVideoLoader(video_path).start()
-        progress = tqdm(total=video_loader.total_frames, desc="Processing", unit="frame",
-                        bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]")
+def tcp_server(host='0.0.0.0', port=8000):
+    global track_ids_in_area_out
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, port))
+        s.listen(1)
+        logging.info(f"TCP server started on {host}:{port}")
+        conn, addr = s.accept()
+        logging.info(f"Connected by {addr}")
+        with conn:
+            while True:
+                try:
+                    data = conn.recv(1024)
+                    if not data:
+                        break
 
-        fps_history = []
-        start_time = time.time()
-        processed_count = 0  # Track number of processed frames for FPS calculation
+                    logging.info(f"Received data: {data.decode()}")
+                    parsed = json.loads(data.decode())
+                    cup_number = parsed.get('cup_number', 0)
+                    apples = prepare_data_for_modbus()
+                    logging.info(f"Sending Modbus data: cup_number={cup_number}, apples={apples}")
+                    send_data_modbus([cup_number] + apples)
+                    track_ids_in_area_out.clear()
 
-        while True:
-            ret, frame = video_loader.read()
+                except json.JSONDecodeError:
+                    logging.warning("Invalid JSON received")
+                except ConnectionResetError:
+                    break
+        logging.info("Connection closed")
+
+
+def send_data_modbus(values):
+    try:
+        logging.info(f"Attempting to send Modbus data: {values}")
+        client.execute(1, cst.WRITE_MULTIPLE_REGISTERS, 0, output_value=values)
+        logging.info(f"Modbus data successfully sent: {values}")
+    except Exception as e:
+        logging.error(f"Error sending Modbus data: {e}")
+        traceback.print_exc()
+
+
+def load_config():
+    try:
+        with open("config.json", "r") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"roi_areas": []}
+
+
+def save_config(config):
+    with open("config.json", "w") as f:
+        json.dump(config, f, indent=4)
+
+
+def process_line_detection(track_id, center_x):
+    global tracker_d
+    for i, (x1, y1, x2, y2) in enumerate(roi_areas):
+        if x1 <= center_x <= x2:  # Проверяем только по горизонтали
+            tracker_d[track_id]['general']['line'] = i + 1
+            return True
+    return False
+
+
+def process_roi_detection(track_id, center_x, center_y):
+    global track_ids_in_area_out
+    for i, (x1, y1, x2, y2) in enumerate(roi_areas):
+        if x1 <= center_x <= x2 and y1 <= center_y <= y2:  # Проверяем попадание в красную зону
+            track_ids_in_area_out.add(track_id)
+            return True
+    if track_id in track_ids_in_area_out:
+        track_ids_in_area_out.remove(track_id)
+    return False
+
+
+def draw_custom_annotations(frame, results):
+    global tracker_d
+    global track_ids_in_area_out
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = 0.5
+    font_thickness = 2
+
+    annotated_frame = frame.copy()
+
+    # Draw ROI zones (красные зоны)
+    for i, (x1, y1, x2, y2) in enumerate(roi_areas):
+        cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), (0, 0, 255), 2)
+        cv2.putText(annotated_frame, f"Zone {i + 1}", (x1, y1 - 10),
+                    font, font_scale, (0, 0, 255), font_thickness)
+
+    # Draw line areas (синие зоны)
+    for i, (x1, y1, x2, y2) in enumerate(roi_areas):
+        cv2.rectangle(annotated_frame, (x1, 0), (x2, 480), (255, 0, 0), 2)
+
+    if results and len(results[0].boxes) > 0:
+        for obj in results[0].boxes:
+            x1, y1, x2, y2 = map(int, obj.xyxy[0].tolist())
+            track_obj = obj.id
+            probs = obj.conf.item()
+
+            if track_obj is None:
+                continue
+
+            track_id = track_obj.item()
+            center_x = int((x1 + x2) / 2)
+            center_y = int((y1 + y2) / 2)
+
+            # Initialize tracker
+            if track_id not in tracker_d:
+                tracker_d[track_id] = {
+                    'general': {
+                        'count': 0,
+                        'sum_bad': 0,
+                        'sum_D': 0,
+                        'sum_median_h': 0,
+                        'line': -1,
+                        'out': False,
+                        'sent': False  # Флаг для проверки отправки данных
+                    }
+                }
+
+            # Determine line in blue area
+            process_line_detection(track_id, center_x)
+
+            # Calculate object characteristics
+            cropped_object = frame[y1:y2, x1:x2]
+            hsv_frame = cv2.cvtColor(cropped_object, cv2.COLOR_BGR2HSV)
+            h_channel = cv2.split(hsv_frame)[0]
+            median_h = np.median(h_channel)
+
+            points = np.array([[[x1, y1]], [[x2, y2]]], dtype=np.float32)
+            corrected_points = cv2.undistortPoints(points, camera_matrix, dist_coeffs)
+            corrected_x1, corrected_y1 = corrected_points[0][0]
+            corrected_x2, corrected_y2 = corrected_points[1][0]
+
+            D = int(round(1000 * ((corrected_x2 - corrected_x1) + (corrected_y2 - corrected_y1)) / 2, 1))
+            D = int(calculate_real_diameter(tracker_d[track_id]['general']['line'], center_y, D))
+
+            if not tracker_d[track_id]['general']['out'] and 60 <= center_y <= 420:
+                tracker_d[track_id]['general']['count'] += 1
+                tracker_d[track_id]['general']['sum_median_h'] += median_h
+                tracker_d[track_id]['general']['sum_D'] += D
+            cls = "good"
+            crop = frame[y1:y2, x1:x2]
+            resized = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB), RESIZE_SIZE)
+            tensor = torch.from_numpy(resized).permute(2, 0, 1).to(device).half() / 255
+            cls_result = classifier(tensor[None])[0]
+            cls = classifier.names[cls_result.probs.top1] if cls_result.probs else 'unknown'
+            if cls == 'bad':
+                tracker_d[track_id]['general']['sum_bad'] += 1
+
+            # Check red zones (ROI)
+            in_zone = process_roi_detection(track_id, center_x, center_y)
+
+            # Send data only once when in red zone
+            if in_zone and not tracker_d[track_id]['general']['sent']:
+                tracker_d[track_id]['general']['sent'] = True
+                logging.info(f"Sending data for track_id {track_id}")
+                # Prepare and send data here (e.g., via TCP or Modbus)
+
+            # Visualize object
+            color = (0, 255, 0) if cls == "good" else (0, 0, 255)
+            text = f"{track_id} D{round(D, 1)} L{tracker_d[track_id]['general']['line']}"
+
+            cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), color, 2)
+            cv2.circle(annotated_frame, (center_x, center_y), 5, (0, 0, 0), 3)
+            cv2.putText(annotated_frame, text,
+                        (x1, max(y1 - 10, 10)),
+                        font, font_scale,
+                        (255, 255, 255), font_thickness)
+
+    return annotated_frame
+
+
+def main():
+    global roi_areas
+    config = load_config()
+    roi_areas = config.get("roi_areas", [])
+
+    # Video setup
+    cap = cv2.VideoCapture(video_path)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+
+    # Suppress YOLO logs
+    logging.getLogger("ultralytics").setLevel(logging.WARNING)
+
+    # Model setup
+    tracker = YOLO(tracker_path)
+    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+    out = cv2.VideoWriter('output.mp4', fourcc, 20.0, (640, 480))
+
+    # Start TCP server
+    server_thread = threading.Thread(target=tcp_server, daemon=True)
+    server_thread.start()
+
+    try:
+        while cap.isOpened():
+            ret, frame = cap.read()
             if not ret:
                 break
 
-            if progress.n % SKIP_FRAMES == 0:
-                processed_frame = self._process_frame(frame)
-                processed_count += 1
+            # Process frame with YOLO (suppress verbose output)
+            results = tracker.track(frame, persist=True, conf=0.65, verbose=False)
+            processed_frame = draw_custom_annotations(frame, results)
 
-                # Calculate FPS based on processed frames
-                current_fps = (processed_count / (time.time() - start_time))*SKIP_FRAMES
-                fps_history.append(current_fps)
-                fps_history = fps_history[-GRAPH_CONFIG['history_len']:]  # Maintain history length
+            # Handle ROI selection
+            key = cv2.waitKey(1)
+            if key == ord(' '):
+                roi = cv2.selectROI("Select ROI", processed_frame)
+                x1, y1, w, h = map(int, roi)
+                roi_areas.append((x1, y1, x1 + w, y1 + h))
+                config["roi_areas"] = roi_areas
+                save_config(config)
 
-                self._draw_fps_graph(processed_frame, current_fps, fps_history)
-                cv2.imshow('Apple Tracker', processed_frame)
-            # No else clause needed; skip processing and displaying
+            # Show output
+            cv2.imshow('Monitoring', processed_frame)
+            out.write(processed_frame)
 
-            # Handle key presses every iteration
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord('q') or progress.n == video_loader.total_frames - 1:
+            if key == ord('q'):
                 break
-            if key == ord('s'):
-                self._handle_roi_selection(frame)
 
-            progress.update(1)
-
-        video_loader.stop()
-        progress.close()
+    finally:
+        cap.release()
+        out.release()
         cv2.destroyAllWindows()
-    def _handle_roi_selection(self, frame):
-        r = cv2.selectROI("Select ROI", frame)
-        self.roi_areas.append((int(r[0]), int(r[1]), int(r[0] + r[2]), int(r[1] + r[3])))
-        self.save_config()
-
-    def _draw_fps_graph(self, frame, fps, history):
-        bg_color = (40, 40, 40)
-        text_color = (0, 255, 0)
-        graph_base = (GRAPH_CONFIG['margin'], GRAPH_CONFIG['margin'])
-
-        cv2.rectangle(frame, graph_base,
-                      (graph_base[0] + GRAPH_CONFIG['width'], graph_base[1] + GRAPH_CONFIG['height']),
-                      bg_color, -1)
-
-        if len(history) > 1:
-            for i in range(1, len(history)):
-                x1 = graph_base[0] + int((i - 1) * GRAPH_CONFIG['width'] / (len(history) - 1))
-                y1 = graph_base[1] + GRAPH_CONFIG['height'] - int(
-                    history[i - 1] / GRAPH_CONFIG['max_fps'] * GRAPH_CONFIG['height'])
-                x2 = graph_base[0] + int(i * GRAPH_CONFIG['width'] / (len(history) - 1))
-                y2 = graph_base[1] + GRAPH_CONFIG['height'] - int(
-                    history[i] / GRAPH_CONFIG['max_fps'] * GRAPH_CONFIG['height'])
-                cv2.line(frame, (x1, y1), (x2, y2), text_color, 1)
-
-        cv2.putText(frame, f'FPS: {fps:.1f}', (graph_base[0] + 10, graph_base[1] + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
-                    text_color, 2)
-
-
-class AsyncVideoLoader:
-    def __init__(self, path, queue_size=128):
-        self.cap = cv2.VideoCapture(path)
-        self.queue = Queue(maxsize=queue_size)
-        self.stopped = False
-        self.total_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
-
-    def start(self):
-        Thread(target=self.update).start()
-        return self
-
-    def update(self):
-        while not self.stopped:
-            if not self.queue.full():
-                ret, frame = self.cap.read()
-                if not ret:
-                    self.stopped = True
-                else:
-                    self.queue.put((ret, frame))
-            else:
-                time.sleep(0.01)
-
-    def read(self):
-        return self.queue.get()
-
-    def stop(self):
-        self.stopped = True
-        self.cap.release()
 
 
 if __name__ == "__main__":
-    tracker = AppleTracker()
-    tracker.run()
+    main()
+import logging
+import cv2
+import time
+from configs.config import *
+from ultralytics import YOLO
+import numpy as np
+import os
+import torch
+import socket
+import json
+import modbus_tk.modbus_tcp as modbus_tcp
+import modbus_tk.defines as cst
+import traceback
+import threading
+from diameter_calibration import calculate_real_diameter
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+# Camera calibration parameters
+camera_matrix = np.array([[803.47702386, 0., 313.04797598],
+                          [0., 820.06811045, 259.12176435],
+                          [0., 0., 1.]], dtype=np.float32)
+dist_coeffs = np.array([[0.56373893, -1.97307867, 0.02051511, -0.00341475, 3.39771401]], dtype=np.float32)
+
+device = 'cuda' if torch.cuda.is_available() else 'mps'
+tracker = YOLO(tracker_path)
+tracker.fuse()
+tracker.model.to(device).half()
+classifier = YOLO(classification_model_path)
+classifier.fuse()
+classifier.model.to(device).half()
+
+# Global variables
+tracker_d = {}
+track_ids_in_area_out = set()
+roi_areas = []
+
+RESIZE_SIZE = (320, 320)
+
+
+# Modbus client setup
+client = modbus_tcp.TcpMaster(host='192.168.1.39', port=502)
+client.set_timeout(10.0)
+
+
+def determine_apple_diametr(d):
+    if d >= 85:
+        return 1
+    elif 76 <= d < 85:
+        return 2
+    elif 65 <= d < 76:
+        return 3
+    elif 55 <= d < 65:
+        return 4
+    else:
+        return 5
+
+
+def prepare_data_for_modbus():
+    try:
+        apple_data = [0, 0, 0, 0]
+        for track_id in track_ids_in_area_out:
+            general = tracker_d[track_id]['general']
+            line = general['line']
+            count = general['count'] or 1
+
+            avg_diameter = general['sum_D'] / count
+            bad_quality = (general['sum_bad'] / count) * 100
+
+            type_apple = 6 if bad_quality >= 80 else determine_apple_diametr(avg_diameter)
+
+            if 1 <= line <= 4:
+                apple_data[line - 1] = type_apple
+
+        return apple_data
+    except Exception as e:
+        logging.error(f"Error preparing Modbus data: {e}")
+        traceback.print_exc()
+        return [0, 0, 0, 0]
+
+
+def tcp_server(host='0.0.0.0', port=8000):
+    global track_ids_in_area_out
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, port))
+        s.listen(1)
+        logging.info(f"TCP server started on {host}:{port}")
+        conn, addr = s.accept()
+        logging.info(f"Connected by {addr}")
+        with conn:
+            while True:
+                try:
+                    data = conn.recv(1024)
+                    if not data:
+                        break
+
+                    logging.info(f"Received data: {data.decode()}")
+                    parsed = json.loads(data.decode())
+                    cup_number = parsed.get('cup_number', 0)
+                    apples = prepare_data_for_modbus()
+                    logging.info(f"Sending Modbus data: cup_number={cup_number}, apples={apples}")
+                    send_data_modbus([cup_number] + apples)
+                    track_ids_in_area_out.clear()
+
+                except json.JSONDecodeError:
+                    logging.warning("Invalid JSON received")
+                except ConnectionResetError:
+                    break
+        logging.info("Connection closed")
+
+
+def send_data_modbus(values):
+    try:
+        logging.info(f"Attempting to send Modbus data: {values}")
+        client.execute(1, cst.WRITE_MULTIPLE_REGISTERS, 0, output_value=values)
+        logging.info(f"Modbus data successfully sent: {values}")
+    except Exception as e:
+        logging.error(f"Error sending Modbus data: {e}")
+        traceback.print_exc()
+
+
+def load_config():
+    try:
+        with open("config.json", "r") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"roi_areas": []}
+
+
+def save_config(config):
+    with open("config.json", "w") as f:
+        json.dump(config, f, indent=4)
+
+
+def process_line_detection(track_id, center_x):
+    global tracker_d
+    for i, (x1, y1, x2, y2) in enumerate(roi_areas):
+        if x1 <= center_x <= x2:  # Проверяем только по горизонтали
+            tracker_d[track_id]['general']['line'] = i + 1
+            return True
+    return False
+
+
+def process_roi_detection(track_id, center_x, center_y):
+    global track_ids_in_area_out
+    for i, (x1, y1, x2, y2) in enumerate(roi_areas):
+        if x1 <= center_x <= x2 and y1 <= center_y <= y2:  # Проверяем попадание в красную зону
+            track_ids_in_area_out.add(track_id)
+            return True
+    if track_id in track_ids_in_area_out:
+        track_ids_in_area_out.remove(track_id)
+    return False
+
+
+def draw_custom_annotations(frame, results):
+    global tracker_d
+    global track_ids_in_area_out
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = 0.5
+    font_thickness = 2
+
+    annotated_frame = frame.copy()
+
+    # Draw ROI zones (красные зоны)
+    for i, (x1, y1, x2, y2) in enumerate(roi_areas):
+        cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), (0, 0, 255), 2)
+        cv2.putText(annotated_frame, f"Zone {i + 1}", (x1, y1 - 10),
+                    font, font_scale, (0, 0, 255), font_thickness)
+
+    # Draw line areas (синие зоны)
+    for i, (x1, y1, x2, y2) in enumerate(roi_areas):
+        cv2.rectangle(annotated_frame, (x1, 0), (x2, 480), (255, 0, 0), 2)
+
+    if results and len(results[0].boxes) > 0:
+        for obj in results[0].boxes:
+            x1, y1, x2, y2 = map(int, obj.xyxy[0].tolist())
+            track_obj = obj.id
+            probs = obj.conf.item()
+
+            if track_obj is None:
+                continue
+
+            track_id = track_obj.item()
+            center_x = int((x1 + x2) / 2)
+            center_y = int((y1 + y2) / 2)
+
+            # Initialize tracker
+            if track_id not in tracker_d:
+                tracker_d[track_id] = {
+                    'general': {
+                        'count': 0,
+                        'sum_bad': 0,
+                        'sum_D': 0,
+                        'sum_median_h': 0,
+                        'line': -1,
+                        'out': False,
+                        'sent': False  # Флаг для проверки отправки данных
+                    }
+                }
+
+            # Determine line in blue area
+            process_line_detection(track_id, center_x)
+
+            # Calculate object characteristics
+            cropped_object = frame[y1:y2, x1:x2]
+            hsv_frame = cv2.cvtColor(cropped_object, cv2.COLOR_BGR2HSV)
+            h_channel = cv2.split(hsv_frame)[0]
+            median_h = np.median(h_channel)
+
+            points = np.array([[[x1, y1]], [[x2, y2]]], dtype=np.float32)
+            corrected_points = cv2.undistortPoints(points, camera_matrix, dist_coeffs)
+            corrected_x1, corrected_y1 = corrected_points[0][0]
+            corrected_x2, corrected_y2 = corrected_points[1][0]
+
+            D = int(round(1000 * ((corrected_x2 - corrected_x1) + (corrected_y2 - corrected_y1)) / 2, 1))
+            D = int(calculate_real_diameter(tracker_d[track_id]['general']['line'], center_y, D))
+
+            if not tracker_d[track_id]['general']['out'] and 60 <= center_y <= 420:
+                tracker_d[track_id]['general']['count'] += 1
+                tracker_d[track_id]['general']['sum_median_h'] += median_h
+                tracker_d[track_id]['general']['sum_D'] += D
+            cls = "good"
+            crop = frame[y1:y2, x1:x2]
+            resized = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB), RESIZE_SIZE)
+            tensor = torch.from_numpy(resized).permute(2, 0, 1).to(device).half() / 255
+            cls_result = classifier(tensor[None])[0]
+            cls = classifier.names[cls_result.probs.top1] if cls_result.probs else 'unknown'
+            if cls == 'bad':
+                tracker_d[track_id]['general']['sum_bad'] += 1
+
+            # Check red zones (ROI)
+            in_zone = process_roi_detection(track_id, center_x, center_y)
+
+            # Send data only once when in red zone
+            if in_zone and not tracker_d[track_id]['general']['sent']:
+                tracker_d[track_id]['general']['sent'] = True
+                logging.info(f"Sending data for track_id {track_id}")
+                # Prepare and send data here (e.g., via TCP or Modbus)
+
+            # Visualize object
+            color = (0, 255, 0) if cls == "good" else (0, 0, 255)
+            text = f"{track_id} D{round(D, 1)} L{tracker_d[track_id]['general']['line']}"
+
+            cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), color, 2)
+            cv2.circle(annotated_frame, (center_x, center_y), 5, (0, 0, 0), 3)
+            cv2.putText(annotated_frame, text,
+                        (x1, max(y1 - 10, 10)),
+                        font, font_scale,
+                        (255, 255, 255), font_thickness)
+
+    return annotated_frame
+
+
+def main():
+    global roi_areas
+    config = load_config()
+    roi_areas = config.get("roi_areas", [])
+
+    # Video setup
+    cap = cv2.VideoCapture(video_path)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+
+    # Suppress YOLO logs
+    logging.getLogger("ultralytics").setLevel(logging.WARNING)
+
+    # Model setup
+    tracker = YOLO(tracker_path)
+    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+    out = cv2.VideoWriter('output.mp4', fourcc, 20.0, (640, 480))
+
+    # Start TCP server
+    server_thread = threading.Thread(target=tcp_server, daemon=True)
+    server_thread.start()
+
+    try:
+        while cap.isOpened():
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            # Process frame with YOLO (suppress verbose output)
+            results = tracker.track(frame, persist=True, conf=0.65, verbose=False)
+            processed_frame = draw_custom_annotations(frame, results)
+
+            # Handle ROI selection
+            key = cv2.waitKey(1)
+            if key == ord(' '):
+                roi = cv2.selectROI("Select ROI", processed_frame)
+                x1, y1, w, h = map(int, roi)
+                roi_areas.append((x1, y1, x1 + w, y1 + h))
+                config["roi_areas"] = roi_areas
+                save_config(config)
+
+            # Show output
+            cv2.imshow('Monitoring', processed_frame)
+            out.write(processed_frame)
+
+            if key == ord('q'):
+                break
+
+    finally:
+        cap.release()
+        out.release()
+        cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()

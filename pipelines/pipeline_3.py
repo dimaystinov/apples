@@ -6,20 +6,18 @@ from ultralytics import YOLO
 import numpy as np
 import os
 import torch
-from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+
 import threading
 import uvicorn
 import json
 
 # Проверка доступности GPU
-device = 'cuda' if torch.cuda.is_available() else 'cpu'
+device = 'mps' # if torch.cuda.is_available() else 'cpu'
 print(f'Using device: {device}')
 
 # Отключение сообщений YOLO
 logging.getLogger('ultralytics').setLevel(logging.WARNING)
 
-app = FastAPI()
 roi_areas = []
 
 def load_config():
@@ -96,12 +94,7 @@ def draw_custom_annotations(frame, results, tracker_d, save_dir, frame_count):
 
     return tracker_d, output
 
-@app.get("/cup_number")
-async def get_cup_number():
-    return JSONResponse(content={"cup_number": 31})
 
-def run_server():
-    uvicorn.run(app, host="0.0.0.0", port=8000)
 
 def main():
     global roi_areas
@@ -156,7 +149,6 @@ def main():
 
             avg_diameter = general_sum_D / general_count
             bad_quality_percentage = (general_sum_bad / general_count) * 100
-
             text = f"Яблоко {int(i)} вышло на {line} линии!\n"
             text += f"Средний h - {round(general_sum_median_h / general_count, 2)}\n"
             text += f"Средний диаметр - {round(avg_diameter, 2)}\n"
@@ -174,7 +166,6 @@ if __name__ == "__main__":
     tracker_model = YOLO(tracker_path)
     video = cv2.VideoCapture(video_path)
 
-    server_thread = threading.Thread(target=run_server, daemon=True)
-    server_thread.start()
-
+    video.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    video.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
     main()
